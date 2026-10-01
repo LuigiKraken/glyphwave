@@ -106,15 +106,19 @@ impl Onset {
     fn step(&mut self, o: f32, delta: f32, refractory: f32, gate: bool) -> f32 {
         let dt = 1.0 / HOP_RATE;
         self.since += dt;
-        self.warm += dt;
+        // warm up again whenever the music starts: the step out of silence
+        // swamps the statistics, and on 3 s alone that hides every onset for
+        // seconds, which reads loud music already playing as calm
+        self.warm = if gate { self.warm + dt } else { 0.0 };
         let sd = (self.var + 1e-6).sqrt();
         let z = (o - self.mean) / sd;
         let is_max = self.hist.iter().all(|&h| o >= h);
         self.hist = [self.hist[1], self.hist[2], o];
-        ema(&mut self.mean, o, dt, 3.0);
+        let tau = if self.warm < 2.0 { 0.4 } else { 3.0 };
+        ema(&mut self.mean, o, dt, tau);
         let d = o - self.mean;
-        ema(&mut self.var, d * d, dt, 3.0);
-        if gate && self.warm > 1.0 && z > delta && is_max && self.since > refractory && o > 0.05 {
+        ema(&mut self.var, d * d, dt, tau);
+        if gate && self.warm > 0.5 && z > delta && is_max && self.since > refractory && o > 0.05 {
             self.since = 0.0;
             ((z - delta) / 4.0 + 0.35).clamp(0.0, 1.0)
         } else {
@@ -820,5 +824,91 @@ impl Analyzer {
             }
         }
         self.period_score = s0;
+    }
+}
+
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use crate::audio::RING;
+
+    fn noise(s: &mut u32) -> f32 {
+        *s ^= *s << 13;
+        *s ^= *s >> 17;
+        *s ^= *s << 5;
+        *s as f32 / u32::MAX as f32 * 2.0 - 1.0
+    }
+
+    /// kind 0 calm pad, 1 house, 2 heavy dubstep
+    fn sample(kind: u32, t: f32, s: &mut u32) -> f32 {
+        let tau = std::f32::consts::TAU;
+        match kind {
+            0 => {
+                let pad: f32 = [220.0f32, 277.0, 330.0].iter().map(|f| (tau * f * t).sin()).sum();
+                0.08 * pad * (0.7 + 0.3 * (t * 0.5).sin()) + 0.004 * noise(s)
+            }
+            1 => {
+                let beat = 60.0 / 124.0;
+                let b = t / beat;
+                let pb = b.fract() * beat;
+                let fk = 45.0 + 120.0 * (-pb * 30.0).exp();
+                let mut x = 0.9 * (tau * fk * pb).sin() * (-pb * 7.0).exp();
+                let off = (b + 0.5).fract() * beat;
+                x += 0.18 * noise(s) * (-off * 40.0).exp();
+                x += 0.25 * (((t * 55.0).fract()) * 2.0 - 1.0);
+                (x * 0.6).tanh() * 0.5
+            }
+            _ => {
+                // 140 bpm half-time: kick on 1, snare on 3, wobble bass, hats in 16ths
+                let beat = 60.0 / 140.0;
+                let b = t / beat;
+                let bar = b / 4.0;
+                let pbar = bar.fract() * 4.0 * beat;
+                let pb = b.fract() * beat;
+                let fk = 40.0 + 150.0 * (-pbar * 25.0).exp();
+                let mut x = 1.2 * (tau * fk * pbar).sin() * (-pbar * 5.0).exp();
+                let ps = ((bar + 0.5).fract()) * 4.0 * beat;
+                x += 0.9 * noise(s) * (-ps * 12.0).exp() + 0.6 * (tau * 200.0 * ps).sin() * (-ps * 20.0).exp();
+                let p16 = (b * 4.0).fract() * beat / 4.0;
+                x += 0.2 * noise(s) * (-p16 * 60.0).exp();
+                let wob = 0.5 + 0.5 * (tau * (b * if (bar as u32) % 2 == 0 { 1.0 } else { 3.0 })).sin();
+                let saw = ((t * 43.65).fract() * 2.0 - 1.0) + ((t * 87.9).fract() * 2.0 - 1.0);
+                x += 1.5 * (saw * (1.0 + 6.0 * wob)).tanh() * (0.4 + 0.6 * wob);
+                (x * 1.2).tanh() * 0.7
+            }
+        }
+    }
+
+    #[test]
+    fn intensity_probe() {
+        for kind in 0..3 {
+            let mut an = Analyzer::new();
+            an.set_bars(60);
+            let mut ring = crate::audio::Ring { l: vec![0.0; RING], r: vec![0.0; RING], pos: 0, total: 0 };
+            let mut seed = 0x1234_5678u32;
+            let dt = 1.0 / 30.0;
+            let mut t = 0.0f32;
+            let mut line = String::new();
+            for frame in 0..(30 * 20) {
+                for _ in 0..(RATE / 30) {
+                    let x = sample(kind, t, &mut seed);
+                    let p = ring.pos;
+                    ring.l[p] = x;
+                    ring.r[p] = x;
+                    ring.pos = (p + 1) % RING;
+                    ring.total += 1;
+                    t += 1.0 / RATE as f32;
+                }
+                an.update(&ring, dt);
+                if frame % 30 == 29 {
+                    let f = &an.f;
+                    let lit = f.mono.iter().sum::<f32>() / f.mono.len() as f32;
+                    let abs = 10.0 * (an.ms_short + 1e-12).log10();
+                    eprintln!("{kind} {:5.1} int {:.2} rate {:.1} en {:.2} abs {:.1} lit {:.2} punch {:.2} lref {:.1}", t, f.intensity, f.onset_rate, f.energy, abs, lit, an.punch, an.lref);
+                }
+            }
+            let f = &an.f;
+            eprintln!("kind {kind}: rms {:.1} rate {:.1} en {:.2} flat {:.2}\n {line}", f.rms_db, f.onset_rate, f.energy, f.flatness);
+        }
     }
 }
